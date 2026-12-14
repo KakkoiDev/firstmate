@@ -378,8 +378,9 @@ fm_task_inbox_doorbell_line() {  # <record-path>
 }
 
 # Ring the doorbell, best-effort: one endpoint-liveness pre-check, one advisory
-# composer pre-check, then the backend's submit machinery with a minimal retry
-# budget, verdict discarded.
+# composer pre-check, then the backend's submit machinery. A doorbell still
+# visible in the composer gets bounded Enter-only retries; an exhausted retry
+# is a failed ring, never a reported success.
 # Returns 0 rang, 1 skipped because the composer PROVENLY holds pending text
 # other than our own doorbell (the watcher re-rings later), 2 the backend send
 # failed, 3 skipped because the endpoint is positively dead or missing (nothing
@@ -391,10 +392,11 @@ fm_task_inbox_doorbell_line() {  # <record-path>
 # CONSTANT line the worker recovers semantically, while skipping on ambiguous
 # verdicts would starve a harness whose idle screen the classifier cannot
 # positively identify (that classifier is advisory here by design).
-# A pending composer holding exactly our own doorbell line is a previous ring
-# whose Enter never landed, so on an agent not reported busy it is submitted
-# rather than skipped; skipping it would block every later ring. On both paths
-# a lost first Enter gets one confirmed retry.
+# A composer holding exactly our own doorbell line is a previous ring whose
+# Enter never landed, even if its structural verdict is ambiguous. On an agent
+# not reported busy it is submitted rather than retyped. "Busy" there needs a native busy
+# verdict that the recorded task's shared classifier does not overrule
+# (fm_task_inbox_ring_busy).
 fm_task_inbox_ring() {  # <backend> <target> <record-path> [expected-label]
   local backend=$1 target=$2 rec=$3 label=${4:-} line cstate verdict
   case "$(fm_backend_agent_state "$backend" "$target" 2>/dev/null || true)" in
@@ -404,17 +406,16 @@ fm_task_inbox_ring() {  # <backend> <target> <record-path> [expected-label]
     return 2
   fi
   cstate=$(fm_backend_composer_state "$backend" "$target" "$label" 2>/dev/null) || cstate=unknown
+  # The classifier can be unsure on a busy Codex screen even while the pane
+  # capture exposes our exact line. Inspect that line before deciding to type,
+  # so an ambiguous re-ring never appends a duplicate doorbell.
+  if fm_task_inbox_composer_holds "$backend" "$target" "$line" "$label"; then
+    fm_task_inbox_ring_busy "$backend" "$target" "$rec" "$label" && return 1
+    fm_task_inbox_submit_existing_doorbell "$backend" "$target" "$line" "$label"
+    return $?
+  fi
   case "$cstate" in
-    pending)
-      fm_task_inbox_composer_holds "$backend" "$target" "$line" "$label" \
-        && [ "$(fm_backend_busy_state "$backend" "$target" 2>/dev/null)" != busy ] \
-        || return 1
-      fm_backend_send_key "$backend" "$target" Enter "$label" >/dev/null 2>&1 || return 2
-      sleep 0.3
-      fm_task_inbox_composer_holds "$backend" "$target" "$line" "$label" || return 0
-      fm_backend_send_key "$backend" "$target" Enter "$label" >/dev/null 2>&1 || return 2
-      return 0
-      ;;
+    pending) return 1 ;;
   esac
   # Accepted residual race: terminal input and Enter are separate delivery
   # steps, so an agent exiting after the liveness check could leave a bare
@@ -423,10 +424,54 @@ fm_task_inbox_ring() {  # <backend> <target> <record-path> [expected-label]
   if ! verdict=$(fm_backend_send_text_submit "$backend" "$target" "$line" 2 0.4 0.3 "$label" 2>/dev/null); then
     return 2
   fi
-  # The verdict is read only to report a failed keystroke; every other value
-  # (empty, pending, unknown, ...) is deliberately ignored, never proof.
+  # The backend verdict may accept a queued Enter while the doorbell is still
+  # visibly in the composer, so check the actual input before reporting rung.
   [ "$verdict" != send-failed ] || return 2
-  return 0
+  fm_task_inbox_submit_existing_doorbell "$backend" "$target" "$line" "$label" already-entered
+}
+
+# Submit only an existing doorbell. The caller has either found it in the
+# composer or just typed it through the backend submit path. Never retype on a
+# re-ring: a swallowed Enter would otherwise append a second copy.
+fm_task_inbox_submit_existing_doorbell() {  # <backend> <target> <line> <label> [already-entered]
+  local backend=$1 target=$2 line=$3 label=${4:-} already_entered=${5:-} i=0
+  while [ "$i" -lt 3 ]; do
+    if [ "$already_entered" = already-entered ]; then
+      fm_task_inbox_composer_holds "$backend" "$target" "$line" "$label" || return 0
+    fi
+    fm_backend_send_key "$backend" "$target" Enter "$label" >/dev/null 2>&1 || return 2
+    sleep 0.3
+    fm_task_inbox_composer_holds "$backend" "$target" "$line" "$label" || return 0
+    already_entered=already-entered
+    i=$((i + 1))
+  done
+  return 2
+}
+
+# Whether the ring's target is busy: the backend's native verdict is busy and,
+# when the record's task has metadata, fm-busy-lib.sh's classifier agrees. A
+# native read that is not busy never defers, so a stale recorded busy (a manual
+# interrupt fires no Stop hook) cannot strand our doorbell. A native busy alone
+# does not defer either: a Herdr `working` left over a Claude pane whose hooks
+# report idle would keep skipping our doorbell while the watcher's guard calls
+# the pane idle and spends the ladder toward a false escalation. The classifier
+# gets the same 40-line tail the watcher passes, so its launch-prompt check
+# applies here too. Without metadata the native verdict stands.
+fm_task_inbox_ring_busy() {  # <backend> <target> <record-path> [expected-label]
+  local dir=${3%/*} state task harness tail40
+  [ "$(fm_backend_busy_state "$1" "$2" 2>/dev/null)" = busy ] || return 1
+  dir=${dir%/handled}
+  task=${dir##*/}
+  task=${task%.inbox}
+  state=${dir%/*}
+  [ -n "$task" ] && [ -f "$state/$task.meta" ] || return 0
+  if ! declare -F fm_busy_is_busy >/dev/null; then
+    # shellcheck source=/dev/null
+    . "$_FM_TASK_INBOX_LIB_DIR/fm-busy-lib.sh" || return 0
+  fi
+  harness=$(fm_meta_get "$state/$task.meta" harness)
+  tail40=$(fm_backend_capture "$1" "$2" 40 "${4:-}" 2>/dev/null) || tail40=
+  fm_busy_is_busy "$1" "$2" "$harness" "$task" "$state" "$tail40" 2>/dev/null
 }
 
 # Whether the composer's content, ignoring line wrapping, is exactly <line>.
