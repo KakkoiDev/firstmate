@@ -348,9 +348,9 @@ case "${1:-}" in
     rule=$(printf '─%.0s' $(seq 64))
     printf '%s\n%s\n' "${FM_FAKE_TRANSCRIPT:-● done}" "$rule"
     if [ -s "$FM_FAKE_COMPOSER" ]; then
-      fold -w 60 "$FM_FAKE_COMPOSER" | awk 'NR == 1 { print "❯ " $0; next } { print "  " $0 }'
+      fold -w 60 "$FM_FAKE_COMPOSER" | awk -v prompt="${FM_FAKE_PROMPT:-❯}" 'NR == 1 { print prompt " " $0; next } { print "  " $0 }'
     else
-      printf '❯ \n'
+      printf '%s \n' "${FM_FAKE_PROMPT:-❯}"
     fi
     printf '%s\n  ? for shortcuts\n' "$rule"
     exit 0 ;;
@@ -408,6 +408,59 @@ test_ring_submits_its_own_stuck_doorbell() {
     || fail "the retry Enter should submit the doorbell once:"$'\n'"$(cat "$log")"
   [ ! -s "$composer" ] || fail "a lost Enter left the doorbell unsubmitted"
   pass "inbox: the ring submits its own stuck doorbell, skips other pending text, and retries a lost Enter once on both paths"
+}
+
+test_codex_doorbell_retries_until_submitted() {
+  local dir state rec doorbell log composer drops rc
+  dir="$TMP_ROOT/ring-codex-swallowed-enter"
+  state="$dir/state"
+  mkdir -p "$state"
+  make_composer_stub "$dir"
+  rec=$(inbox_lib "$state" fm_task_inbox_write "$state" t1 "please continue")
+  doorbell=$(inbox_lib "$state" fm_task_inbox_doorbell_line "$rec")
+  log="$dir/send.log"; composer="$dir/composer"; drops="$dir/drops"
+  ring() {
+    PATH="$dir/fakebin:$PATH" FM_SEND_LOG="$log" FM_FAKE_COMPOSER="$composer" \
+      FM_FAKE_DROP_ENTERS="$drops" FM_FAKE_PROMPT='›' \
+      inbox_lib "$state" fm_task_inbox_ring tmux sess:fm-t1 "$rec" fm-t1
+  }
+  ring_with_unknown_state() {
+    PATH="$dir/fakebin:$PATH" FM_SEND_LOG="$log" FM_FAKE_COMPOSER="$composer" \
+      FM_FAKE_DROP_ENTERS="$drops" FM_FAKE_PROMPT='›' FM_STATE_OVERRIDE="$state" \
+      bash -c '
+        . "$1"
+        fm_backend_composer_state() { printf unknown; }
+        fm_task_inbox_ring tmux sess:fm-t1 "$2" fm-t1
+      ' _ "$ROOT/bin/fm-task-inbox-lib.sh" "$rec"
+  }
+
+  : > "$log"; : > "$composer"; echo 2 > "$drops"
+  rc=0; ring || rc=$?
+  [ "$rc" = 0 ] || fail "Codex doorbell should submit after swallowed Enter, got rc $rc"
+  [ "$(cat "$log")" = "SUBMIT: $doorbell" ] \
+    || fail "Codex doorbell remained unsubmitted: $(cat "$composer")"
+  [ ! -s "$composer" ] || fail "Codex doorbell stayed in the input box"
+
+  : > "$log"; printf '%s' "$doorbell" > "$composer"; echo 2 > "$drops"
+  rc=0; ring || rc=$?
+  [ "$rc" = 0 ] || fail "re-ring should submit the existing Codex doorbell, got rc $rc"
+  [ "$(cat "$log")" = "SUBMIT: $doorbell" ] \
+    || fail "re-ring duplicated or stranded the existing doorbell: $(cat "$composer")"
+  [ ! -s "$composer" ] || fail "re-ring left the Codex doorbell in the input box"
+
+  : > "$log"; printf '%s' "$doorbell" > "$composer"; echo 2 > "$drops"
+  rc=0; ring_with_unknown_state || rc=$?
+  [ "$rc" = 0 ] || fail "ambiguous composer re-ring should submit the existing doorbell, got rc $rc"
+  [ "$(cat "$log")" = "SUBMIT: $doorbell" ] \
+    || fail "ambiguous composer re-ring appended a second doorbell: $(cat "$composer")"
+  [ ! -s "$composer" ] || fail "ambiguous composer re-ring left the doorbell in the input box"
+
+  : > "$log"; : > "$composer"; echo 20 > "$drops"
+  rc=0; ring || rc=$?
+  [ "$rc" = 2 ] || fail "persistently unsubmitted doorbell must report delivery failure, got rc $rc"
+  [ "$(cat "$composer")" = "$doorbell" ] || fail "failed submit changed the doorbell text"
+  [ ! -s "$log" ] || fail "failed submit reported a completed submission"
+  pass "inbox: Codex doorbell retries swallowed Enter, re-rings without duplicate text, and reports persistent failure"
 }
 
 # The stuck-doorbell submit defers only when the native verdict is busy and the
@@ -1485,7 +1538,7 @@ test_watcher_escalates_once_after_budget() {
     FM_SEND_LOG="$log" FM_FAKE_TMUX_CAPTURE="$(idle_capture "$dir")" \
     FM_TASK_INBOX_RING_MAX=1
   pid=$!
-  wait_watcher_gone "$pid" \
+  wait_watcher_gone "$pid" 300 \
     || { kill "$pid" 2>/dev/null; fail "the watcher never escalated a spent ring budget"; }
   rings=$(grep -cF 'Firstmate instruction waiting' "$log" || true)
   [ "$rings" = 1 ] || fail "expected exactly 1 doorbell before escalation, got $rings:"$'\n'"$(cat "$log")"
@@ -1555,6 +1608,7 @@ test_doorbell_is_a_shell_noop
 test_doorbell_rejects_terminal_controls
 test_ring_skips_dead_agent
 test_ring_submits_its_own_stuck_doorbell
+test_codex_doorbell_retries_until_submitted
 test_ring_stuck_doorbell_needs_native_and_recorded_busy
 test_idempotent_write_dedups_exact_body
 test_idempotent_write_prefilters_history
